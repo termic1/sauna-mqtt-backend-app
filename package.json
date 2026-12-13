@@ -11,6 +11,7 @@
     "dotenv": "latest",
     "express": "latest",
     "mqtt": "latest",
-    "ws": "latest"
+    "pg": "^8.13.0",
+    "ws": "8.23.2"
   }
 }

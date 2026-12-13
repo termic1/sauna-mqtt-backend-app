@@ -1,3 +1,4 @@
+import { installAdmin } from "./admin.js";
 import express from "express";
 import cors from "cors";
 import dotenv from "dotenv";
@@ -421,5 +422,7 @@ app.post("/api/device/:deviceId/settings",(req,res) => {
     return res.json({ok:true,topic,settings});
   });
 });
+
+installAdmin(app,mqttClient,[[MQTT_PREFIX,"GeyserSteam"],[ICEMAKER_PREFIX,"A&V Ice Maker"]],deviceAllowed);
 
 server.listen(PORT,()=>console.log(`Backend running on port ${PORT}`));
