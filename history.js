@@ -1,0 +1,10 @@
+// Observed usage only: never infer operation across missing telemetry.
+export async function initializeHistory(pool){await pool.query(`CREATE TABLE IF NOT EXISTS equipment_usage_hourly(project text,device_id text,metric text,hour timestamptz,seconds double precision NOT NULL DEFAULT 0,starts bigint NOT NULL DEFAULT 0,PRIMARY KEY(project,device_id,metric,hour));`)}
+export function usageCollector(pool){
+ const previous=new Map(),pending=new Map();let flushing=false;
+ function add(p,id,metric,time,seconds,starts){const hour=Math.floor(time/3600000)*3600000;const key=JSON.stringify([p,id,metric,hour]);const r=pending.get(key)||{p,id,metric,hour,seconds:0,starts:0};r.seconds+=seconds;r.starts+=starts;pending.set(key,r);}
+ function observe(p,id,s,now){const key=p+'/'+id;const old=previous.get(key);const fields=p==='geysersteam'?{sauna:'on',steam:'steam',infrared:'iron',lighting:'lon',aromatherapy:'apump'}:p==='geysericemaker'?{machine:'on'}:{};
+ if(s.online===false){previous.delete(key);return;}if(old&&now>old.now&&now-old.now<=15000){for(const [metric,k] of Object.entries(fields)){if(old.s[k]===true&&typeof s[k]==='boolean'){let t=old.now;while(t<now){const end=Math.min(now,(Math.floor(t/3600000)+1)*3600000);add(p,id,metric,t,(end-t)/1000,0);t=end;}}if(old.s[k]===false&&s[k]===true)add(p,id,metric,now,0,1);}}previous.set(key,{now,s});}
+ async function flush(){if(flushing)return;flushing=true;try{for(const [key,r] of [...pending].slice(0,500)){pending.delete(key);try{await pool.query(`INSERT INTO equipment_usage_hourly VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(project,device_id,metric,hour) DO UPDATE SET seconds=equipment_usage_hourly.seconds+excluded.seconds,starts=equipment_usage_hourly.starts+excluded.starts`,[r.p,r.id,r.metric,new Date(r.hour),r.seconds,r.starts]);}catch(e){const n=pending.get(key);if(n){n.seconds+=r.seconds;n.starts+=r.starts;}else pending.set(key,r);throw e;}}}catch{console.error('Usage persistence delayed');}finally{flushing=false;}}
+ setInterval(flush,10000).unref();return {observe,reset:()=>previous.clear()};
+}
