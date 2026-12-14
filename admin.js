@@ -4,12 +4,28 @@ import {createDatabase,initialize} from './database.js';
 const scrypt=promisify(scryptCb);
 const hash=async(p,s=randomBytes(16).toString('hex'))=>s+':'+(await scrypt(p,s,64)).toString('hex');
 async function verify(p,h){if(typeof p!=='string'||p.length>128||!h)return false;const a=Buffer.from(await hash(p,h.split(':')[0]));const b=Buffer.from(h);return a.length===b.length&&timingSafeEqual(a,b);}
+async function synchronizeMasterPassword(pool,password){
+ const c=await pool.connect();
+ try{
+  await c.query('BEGIN');
+  await c.query("INSERT INTO equipment_users(username,password_hash,role) VALUES('master',$1,'master') ON CONFLICT DO NOTHING",[await hash(password)]);
+  const u=(await c.query("SELECT password_hash,role FROM equipment_users WHERE username='master' FOR UPDATE")).rows[0];
+  if(!u||u.role!=='master')throw Error('Master account role mismatch');
+  const changed=!await verify(password,u.password_hash);
+  if(changed){
+   await c.query("UPDATE equipment_users SET password_hash=$1 WHERE username='master'",[await hash(password)]);
+   await c.query("DELETE FROM equipment_sessions WHERE username='master'");
+  }
+  await c.query('COMMIT');
+  console.log(changed?'Master password synchronized from environment':'Master password verified against environment');
+ }catch(e){await c.query('ROLLBACK');throw e;}finally{c.release();}
+}
 export function installAdmin(app,mqtt,prefixes,allowed){
  let pool,ready=false,initializing=false;const projects=new Set(),live=new Map(),pending=new Map(),attempts=new Map();
  const secret=process.env.ADMIN_SESSION_SECRET||'';const master=process.env.ADMIN_MASTER_PASSWORD||'';
  const digest=t=>createHmac('sha256',secret).update(t).digest('hex');
  const subscribe=()=>{if(mqtt.connected&&projects.size)mqtt.subscribe([...projects].map(p=>`${p}/+/status`),e=>{if(e)console.error('Admin MQTT subscription failed');});};
- async function boot(){if(ready||initializing)return;initializing=true;try{if(secret.length<32||master.length<12||master.length>128)throw Error('Admin credentials must be configured (password 12-128, secret >=32)');pool??=createDatabase();await initialize(pool,prefixes);await pool.query("INSERT INTO equipment_users(username,password_hash,role) VALUES('master',$1,'master') ON CONFLICT DO NOTHING",[await hash(master)]);for(const r of (await pool.query('SELECT prefix FROM equipment_projects')).rows)projects.add(r.prefix);ready=true;subscribe();console.log('Equipment admin database ready');}catch(e){console.error('Admin initialization failed:',e.code||e.message);}finally{initializing=false;}}
+ async function boot(){if(ready||initializing)return;initializing=true;try{if(secret.length<32||master.length<12||master.length>128)throw Error('Admin credentials must be configured (password 12-128, secret >=32)');pool??=createDatabase();await initialize(pool,prefixes);await synchronizeMasterPassword(pool,master);for(const r of (await pool.query('SELECT prefix FROM equipment_projects')).rows)projects.add(r.prefix);ready=true;subscribe();console.log('Equipment admin database ready');}catch(e){console.error('Admin initialization failed:',e.code||e.message);}finally{initializing=false;}}
  void boot();setInterval(boot,30000).unref();mqtt.on('connect',subscribe);
  mqtt.on('message',(topic,buf,packet)=>{const [p,id,kind,...rest]=topic.split('/');if(!ready||!projects.has(p)||kind!=='status'||rest.length||!(/^[A-F0-9]{12}$/).test(id)||!allowed(id)||buf.length>16384)return;try{const s=JSON.parse(buf);if(!s||typeof s!=='object'||Array.isArray(s))return;const key=p+'/'+id; if(!live.has(key)&&live.size>=10000)return;const old=live.get(key);const seen=packet?.retain?old?.seen||null:Date.now();const status={};for(const [k,v] of Object.entries(s))if(!/pass|secret|token|nonce|credential|key/i.test(k)&&(v===null||['number','boolean','string'].includes(typeof v)))status[k]=typeof v==='string'?v.slice(0,256):v;const r={p,id,seen,status};live.set(key,r);pending.set(key,r);}catch{}});
  let flushing=false;setInterval(async()=>{if(!ready||flushing)return;flushing=true;try{for(const [key,r] of [...pending].slice(0,200)){await pool.query(`INSERT INTO equipment_devices(project,device_id,last_seen,firmware) VALUES($1,$2,$3,$4) ON CONFLICT(project,device_id) DO UPDATE SET last_seen=GREATEST(equipment_devices.last_seen,excluded.last_seen),firmware=COALESCE(excluded.firmware,equipment_devices.firmware)`,[r.p,r.id,r.seen?new Date(r.seen):null,String(r.status.fw||'').slice(0,64)||null]);if(pending.get(key)===r)pending.delete(key);}}catch{console.error('Admin device persistence delayed');}finally{flushing=false;}},10000).unref();
