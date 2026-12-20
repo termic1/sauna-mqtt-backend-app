@@ -1,5 +1,6 @@
-// V1.5.0: WT32-ETH01 actuator schema 1 monitor and command audit.
+// V1.5.1: WT32-ETH01 actuator schema 1 monitor and command audit.
 import {randomUUID} from 'node:crypto';
+export const ACTUATOR_PROJECT='likkactu';
 const ID=/^[A-F0-9]{12}$/, BOOT=/^[A-F0-9]{16}$/, TOKEN=/^[A-F0-9]{16}-[A-F0-9]{8}$/, CID=/^[A-Za-z0-9_-]{1,48}$/;
 const MAX_SEQ=0xffffffff, STALE_MS=20000, DAY_MS=86400000;
 const counters=['openMs','closedMs','unknownMs','openEntries','closedEntries','acceptedCommands','targetChanges'];
@@ -98,6 +99,7 @@ export async function initializeActuators(pool){
    PRIMARY KEY(project,device_id,session,command_id,result)
  );
  CREATE INDEX IF NOT EXISTS equipment_actuator_acks_received ON equipment_actuator_acks(project,device_id,received_at DESC);`);
+ await pool.query("INSERT INTO equipment_projects(prefix,name,config) VALUES($1,$2,$3) ON CONFLICT(prefix) DO NOTHING",[ACTUATOR_PROJECT,'LIKK Water Actuators',JSON.stringify({description:'LIKK water valve monitoring and administration',color:'#35b9a5',geolocation:false,frontend:''})]);
  return new Set((await pool.query("SELECT project,device_id FROM equipment_devices WHERE device_type='actuator'")).rows.map(r=>r.project+'/'+r.device_id));
 }
 async function eventInsert(c,p,id,s,at){
@@ -135,8 +137,12 @@ export function createActuatorStore({getPool,live,mqtt,blocked,observeFirmware})
    const old=(await c.query('SELECT status,live_at FROM equipment_actuator_latest WHERE project=$1 AND device_id=$2 FOR UPDATE',[p,id])).rows[0];
    // A retained snapshot can classify a device and seed offline display,
    // but never replace stored live data or establish presence/history.
-   await c.query(`INSERT INTO equipment_devices(project,device_id,device_type,firmware,last_seen)
-   VALUES($1,$2,'actuator',$3,NULL) ON CONFLICT(project,device_id) DO UPDATE SET device_type='actuator'`,[p,id,s.fw||null]);
+   await c.query(`INSERT INTO equipment_devices(project,device_id,device_type,firmware,last_seen,registration_blocked,lifecycle)
+   SELECT $1,$2,'actuator',$3,NULL,COALESCE(old.registration_blocked,false),
+    CASE WHEN old.lifecycle='retired' THEN 'retired' ELSE 'installed' END
+   FROM (SELECT 1) AS seed LEFT JOIN equipment_devices old
+     ON old.project='geysersteam' AND old.device_id=$2 AND old.device_type='actuator'
+   ON CONFLICT(project,device_id) DO UPDATE SET device_type='actuator'`,[p,id,s.fw||null]);
    if((retained&&old)||(!retained&&old?.status?.bootId===s.bootId&&s.seq<=old.status.seq&&old.live_at)){
     await c.query('COMMIT');known.add(key);return;
    }
@@ -148,6 +154,9 @@ export function createActuatorStore({getPool,live,mqtt,blocked,observeFirmware})
     VALUES($1,$2,$3,$4,$5) ON CONFLICT(project,device_id) DO UPDATE SET
     status=excluded.status,received_at=excluded.received_at,live_at=excluded.live_at`,[p,id,JSON.stringify(s),new Date(at),retained?null:new Date(at)]);
    if(!retained){
+    // Only a validated live sample in the new namespace archives an old
+    // classified actuator. Never delete its customer or historical data.
+    await c.query("UPDATE equipment_devices SET archived=true WHERE project='geysersteam' AND device_id=$1 AND device_type='actuator' AND NOT archived",[id]);
     await eventInsert(c,p,id,s,at);
     await c.query(`UPDATE equipment_devices SET last_seen=GREATEST(last_seen,$3),firmware=COALESCE($4,firmware)
     WHERE project=$1 AND device_id=$2`,[p,id,new Date(at),s.fw||null]);
@@ -162,7 +171,7 @@ export function createActuatorStore({getPool,live,mqtt,blocked,observeFirmware})
  }
  function receive(p,id,kind,v,retained,at=Date.now()){
   const key=keyFor(p,id);
-  if(blocked(key)||(!known.has(key)&&known.size>=10000))return false;
+  if(p!==ACTUATOR_PROJECT||blocked(key)||(!known.has(key)&&known.size>=10000))return false;
   if(kind==='status'||kind==='event'){
    const s=snapshot(v,id);if(!s)return false;
    if(kind==='status'){
@@ -259,7 +268,7 @@ export function installActuatorRoutes(app,{route,auth,elevated,getPool,store,mqt
    pool.query("SELECT session,command_id,command_seq,result,received_at,ack FROM equipment_actuator_acks WHERE project=$1 AND device_id=$2 AND received_at>=now()-$3::int*interval '1 day' ORDER BY received_at DESC LIMIT $4",[p,id,days,controlOnly?100:400])
   ]);
   const s=store.context(p,id),opts=permissionOptions(),blocked=d.archived||d.registration_blocked||d.lifecycle==='retired'||u.role==='viewer';
-  const can=cmd=>blocked?'Device or account is read-only':movementPermission(cmd,u,s,opts);
+  const can=cmd=>p!==ACTUATOR_PROJECT?'Previous MQTT project — historical records only':blocked?'Device or account is read-only':movementPermission(cmd,u,s,opts);
   r.json({online:store.online(p,id),latest:latest.rows[0]||null,days,daily:daily.rows,events:events.rows,connections:connections.rows,
    commands:commands.rows.map(c=>commandResult(c,acks.rows)),acks:acks.rows.slice(0,150),
    control:{status:can('status'),close:can('close'),open:can('open')}});
@@ -271,6 +280,7 @@ export function installActuatorRoutes(app,{route,auth,elevated,getPool,store,mqt
   if(u.role==='viewer')return r.status(403).json({error:'Read-only account'});
   const d=await device(q,r,u);if(!d)return;
   const p=q.params.project,id=q.params.id;
+  if(p!==ACTUATOR_PROJECT)return r.status(409).json({error:'Previous MQTT project is historical only; use likkactu'});
   if(d.archived||d.registration_blocked||d.lifecycle==='retired')return r.status(409).json({error:'Device is not eligible for commands'});
   if(command!=='status'&&q.body?.confirm!==command)return r.status(400).json({error:'Explicit operation confirmation required'});
   const pool=getPool(),c=await pool.connect();const lock='actuator-command/'+p+'/'+id;let locked=false;
