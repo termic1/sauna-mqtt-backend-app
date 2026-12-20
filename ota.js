@@ -117,7 +117,7 @@ export function installOtaRoutes(app,{route,auth,elevated,getPool,live,mqtt,allo
     const p=q.params.project;if(u.project!==p)return r.status(403).json({error:'Forbidden'});
     const source=manifestSource(p);
     const pool=getPool();
-    const rows=(await pool.query('SELECT device_id,firmware,customer,lifecycle,archived,registration_blocked FROM equipment_devices WHERE project=$1 AND NOT archived AND NOT registration_blocked AND lifecycle<>\'retired\' ORDER BY device_id LIMIT 1000',[p])).rows.filter(d=>allowed(d.device_id));
+    const rows=(await pool.query('SELECT device_id,firmware,customer,lifecycle,archived,registration_blocked FROM equipment_devices WHERE project=$1 AND NOT archived AND NOT registration_blocked AND device_type IS DISTINCT FROM \'actuator\' AND lifecycle<>\'retired\' ORDER BY device_id LIMIT 1000',[p])).rows.filter(d=>allowed(d.device_id));
     let fetched=null,manifestError='';
     if(source){try{fetched=await readManifest(p);}catch(e){manifestError=e.message||'GitHub manifest unavailable.';}}
     const devices=rows.map(d=>{
@@ -149,7 +149,7 @@ export function installOtaRoutes(app,{route,auth,elevated,getPool,live,mqtt,allo
     const {deviceIds,version,url,revision,disableDefault}=q.body||{};
     if(!Array.isArray(deviceIds)||!deviceIds.length||deviceIds.length>20||deviceIds.some(id=>typeof id!=='string'||!ID.test(id))||new Set(deviceIds).size!==deviceIds.length||!validVersion(version)||!acceptedBinary(p,url)||typeof revision!=='string')return r.status(400).json({error:'Invalid release plan'});
     const pool=getPool();
-    const rows=(await pool.query("SELECT device_id,firmware FROM equipment_devices WHERE project=$1 AND device_id=ANY($2::text[]) AND NOT archived AND NOT registration_blocked AND lifecycle<>'retired'",[p,deviceIds])).rows;
+    const rows=(await pool.query("SELECT device_id,firmware FROM equipment_devices WHERE project=$1 AND device_id=ANY($2::text[]) AND NOT archived AND NOT registration_blocked AND device_type IS DISTINCT FROM 'actuator' AND lifecycle<>'retired'",[p,deviceIds])).rows;
     if(rows.length!==deviceIds.length||deviceIds.some(id=>!allowed(id)))return r.status(409).json({error:'One or more selected devices are not eligible.'});
     for(const d of rows){
       const l=live.get(p+'/'+d.device_id);
