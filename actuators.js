@@ -235,7 +235,7 @@ export function commandResult(row,acks,now=Date.now()){
  if(selected)return {...row,phase:!terminal&&now-new Date(row.issued_at).getTime()>60000?'accepted_no_confirmation':selected.result,reason:selected.ack?.reason||'',position:selected.ack?.position,ackAt:selected.received_at};
  return {...row,phase:row.dispatch==='not_sent'?'not_sent':now-new Date(row.issued_at).getTime()>60000?'no_confirmation':row.dispatch};
 }
-const permissionOptions=()=>({enabled:process.env.ACTUATOR_COMMANDS_ENABLED==='true',open:process.env.ACTUATOR_OPEN_ENABLED==='true',ids:new Set((process.env.ACTUATOR_COMMAND_DEVICE_IDS||'').split(',').map(x=>x.trim().toUpperCase()).filter(ID.test.bind(ID)))});
+export const permissionOptions=()=>({enabled:process.env.ACTUATOR_COMMANDS_ENABLED==='true',open:process.env.ACTUATOR_OPEN_ENABLED==='true',ids:new Set((process.env.ACTUATOR_COMMAND_DEVICE_IDS||'').split(',').map(x=>x.trim().toUpperCase()).filter(ID.test.bind(ID)))});
 function publish(mqtt,topic,body){
  return new Promise(resolve=>{
   if(!mqtt.connected)return resolve('not_sent');
@@ -283,10 +283,20 @@ export function installActuatorRoutes(app,{route,auth,elevated,getPool,store,mqt
   if(p!==ACTUATOR_PROJECT)return r.status(409).json({error:'Previous MQTT project is historical only; use likkactu'});
   if(d.archived||d.registration_blocked||d.lifecycle==='retired')return r.status(409).json({error:'Device is not eligible for commands'});
   if(command!=='status'&&q.body?.confirm!==command)return r.status(400).json({error:'Explicit operation confirmation required'});
-  const pool=getPool(),c=await pool.connect();const lock='actuator-command/'+p+'/'+id;let locked=false;
+  return dispatchActuatorCommand(q,r,{u,p,id,command,getPool,store,mqtt});
+ }));
+}
+
+// Shared dispatcher: one audit/sequence/lock/permission path for both portals.
+export async function dispatchActuatorCommand(q,r,{u,p,id,command,getPool,store,mqtt,authorize}){
+  const pool=getPool(),c=await pool.connect();const lock='actuator-command/'+p+'/'+id;let locked=false,scopeLocked=false;
   try{
    locked=(await c.query('SELECT pg_try_advisory_lock(hashtext($1)) AS locked',[lock])).rows[0]?.locked===true;
    if(!locked)return r.status(409).json({error:'Another command is being prepared; refresh and try again'});
+   if(authorize){
+    await c.query("SELECT pg_advisory_lock_shared(hashtext('likk-authorization'))");scopeLocked=true;
+    const denied=await authorize(c);if(denied)return r.status(403).json({error:denied});
+   }
    // Recheck registration and freshness while holding publisher lock.
    const fresh=(await c.query("SELECT device_type,archived,registration_blocked,lifecycle FROM equipment_devices WHERE project=$1 AND device_id=$2",[p,id])).rows[0];
    if(!fresh||fresh.device_type!=='actuator'||fresh.archived||fresh.registration_blocked||fresh.lifecycle==='retired')return r.status(409).json({error:'Device not eligible'});
@@ -308,8 +318,8 @@ export function installActuatorRoutes(app,{route,auth,elevated,getPool,store,mqt
    r.status(202).json({commandId,commandSeq:seq,session,dispatch,expiresAt,command});
   }finally{
    let broken=false;
+   if(scopeLocked)try{await c.query("SELECT pg_advisory_unlock_shared(hashtext('likk-authorization'))");}catch{broken=true;}
    if(locked)try{await c.query('SELECT pg_advisory_unlock(hashtext($1))',[lock]);}catch{broken=true;}
    c.release(broken);
   }
- }));
 }
