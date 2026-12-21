@@ -9,7 +9,7 @@ const fields=['schema','deviceType','deviceId','fw','bootId','seq','event','time
  'feedbackValid','feedbackStable','moving','fault','faultCode','storageOK','tamperOpen','lastCommandSource',
  'travelMs',...counters,'network','ethInitialized','ethLink','ip','ethMac','linkMbps','telemetryDropped','timeValid',
  'legacyMqttConnected','legacyEchoOK','legacyDropped','hiveMqttConnected','hiveSession','hiveCommandId','hiveDropped',
- 'ethIp','wifiIp','wifiReady','hiveLastCommandSeq','hiveAllowMovement','hiveAllowOpen','hiveLikkCloseLatched'];
+ 'configRevision','provisionPaired','legacyExplicit','identityPending','stagedClientId','stagedDeviceId','wifiConfigured','ethIp','wifiIp','wifiReady','hiveLastCommandSeq','hiveAllowMovement','hiveAllowOpen','hiveLikkCloseLatched'];
 const isObject=v=>v&&typeof v==='object'&&!Array.isArray(v);
 const nat=v=>Number.isSafeInteger(v)&&v>=0;
 const tokenOK=(token,boot)=>typeof token==='string'&&TOKEN.test(token)&&(!boot||token.startsWith(boot+'-'));
