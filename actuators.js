@@ -9,7 +9,7 @@ const fields=['schema','deviceType','deviceId','fw','bootId','seq','event','time
  'feedbackValid','feedbackStable','moving','fault','faultCode','storageOK','tamperOpen','lastCommandSource',
  'travelMs',...counters,'network','ethInitialized','ethLink','ip','ethMac','linkMbps','telemetryDropped','timeValid',
  'legacyMqttConnected','legacyEchoOK','legacyDropped','hiveMqttConnected','hiveSession','hiveCommandId','hiveDropped',
- 'configRevision','provisionPaired','legacyExplicit','identityPending','stagedClientId','stagedDeviceId','wifiConfigured','ethIp','wifiIp','wifiReady','hiveLastCommandSeq','hiveAllowMovement','hiveAllowOpen','hiveLikkCloseLatched'];
+ 'setupAP','apCredentialTag','identityActivating','maintenanceBusy','restartAllowed','movementSource','movementCommandId','configRevision','provisionPaired','legacyExplicit','identityPending','stagedClientId','stagedDeviceId','wifiConfigured','ethIp','wifiIp','wifiReady','hiveLastCommandSeq','hiveAllowMovement','hiveAllowOpen','hiveLikkCloseLatched'];
 const isObject=v=>v&&typeof v==='object'&&!Array.isArray(v);
 const nat=v=>Number.isSafeInteger(v)&&v>=0;
 const tokenOK=(token,boot)=>typeof token==='string'&&TOKEN.test(token)&&(!boot||token.startsWith(boot+'-'));
@@ -23,7 +23,9 @@ export function snapshot(v,id){
     typeof v.event!=='string'||!v.event.length||v.event.length>64||
     typeof v.fault!=='boolean'||typeof v.feedbackValid!=='boolean'||
     (v.hiveSession!==''&&!tokenOK(v.hiveSession,v.bootId)))return null;
- return sanitize(v,fields);
+ const safe=sanitize(v,fields);
+ if(typeof safe.apCredentialTag!=='string'||! /^(?:[0-9a-f]{32})?$/.test(safe.apCredentialTag))delete safe.apCredentialTag;
+ return safe;
 }
 export function availability(v,id){
  if(!isObject(v)||v.deviceId!==id||!BOOT.test(v.bootId||'')||!tokenOK(v.session,v.bootId)||typeof v.online!=='boolean')return null;
@@ -98,6 +100,7 @@ export async function initializeActuators(pool){
    command_seq bigint NOT NULL,result text NOT NULL,received_at timestamptz NOT NULL,ack jsonb NOT NULL,
    PRIMARY KEY(project,device_id,session,command_id,result)
  );
+ ALTER TABLE equipment_actuator_commands ADD COLUMN IF NOT EXISTS origin text NOT NULL DEFAULT 'unknown';
  CREATE INDEX IF NOT EXISTS equipment_actuator_acks_received ON equipment_actuator_acks(project,device_id,received_at DESC);`);
  await pool.query("INSERT INTO equipment_projects(prefix,name,config) VALUES($1,$2,$3) ON CONFLICT(prefix) DO NOTHING",[ACTUATOR_PROJECT,'LIKK Water Actuators',JSON.stringify({description:'LIKK water valve monitoring and administration',color:'#35b9a5',geolocation:false,frontend:''})]);
  return new Set((await pool.query("SELECT project,device_id FROM equipment_devices WHERE device_type='actuator'")).rows.map(r=>r.project+'/'+r.device_id));
@@ -262,7 +265,7 @@ export function installActuatorRoutes(app,{route,auth,elevated,getPool,store,mqt
   const [latest,daily,events,connections,commands,acks]=await Promise.all([
    pool.query('SELECT status,received_at,live_at FROM equipment_actuator_latest WHERE project=$1 AND device_id=$2',[p,id]),
    controlOnly?empty:pool.query("SELECT day::text,open_ms,closed_ms,unknown_ms,unobserved_ms,open_entries,closed_entries,commands,target_changes FROM equipment_actuator_daily WHERE project=$1 AND device_id=$2 AND day>=(now() AT TIME ZONE 'UTC')::date-($3::int-1) ORDER BY day",[p,id,days]),
-   controlOnly?empty:pool.query("SELECT received_at,status FROM equipment_actuator_events WHERE project=$1 AND device_id=$2 AND received_at>=now()-$3::int*interval '1 day' ORDER BY received_at DESC LIMIT 150",[p,id,days]),
+   controlOnly?empty:pool.query("SELECT e.received_at,e.status,c.origin AS command_origin,c.actor AS command_actor,m.origin AS movement_origin,m.actor AS movement_actor FROM equipment_actuator_events e LEFT JOIN equipment_actuator_commands c ON c.project=e.project AND c.device_id=e.device_id AND c.command_id=e.status->>'hiveCommandId' LEFT JOIN equipment_actuator_commands m ON m.project=e.project AND m.device_id=e.device_id AND m.command_id=e.status->>'movementCommandId' WHERE e.project=$1 AND e.device_id=$2 AND e.received_at>=now()-$3::int*interval '1 day' ORDER BY e.received_at DESC LIMIT 150",[p,id,days]),
    controlOnly?empty:pool.query("SELECT received_at,session,online FROM equipment_actuator_connections WHERE project=$1 AND device_id=$2 AND received_at>=now()-$3::int*interval '1 day' ORDER BY received_at DESC LIMIT 100",[p,id,days]),
    pool.query("SELECT * FROM equipment_actuator_commands WHERE project=$1 AND device_id=$2 AND issued_at>=now()-$3::int*interval '1 day' ORDER BY issued_at DESC LIMIT $4",[p,id,days,controlOnly?20:100]),
    pool.query("SELECT session,command_id,command_seq,result,received_at,ack FROM equipment_actuator_acks WHERE project=$1 AND device_id=$2 AND received_at>=now()-$3::int*interval '1 day' ORDER BY received_at DESC LIMIT $4",[p,id,days,controlOnly?100:400])
@@ -288,7 +291,7 @@ export function installActuatorRoutes(app,{route,auth,elevated,getPool,store,mqt
 }
 
 // Shared dispatcher: one audit/sequence/lock/permission path for both portals.
-export async function dispatchActuatorCommand(q,r,{u,p,id,command,getPool,store,mqtt,authorize}){
+export async function dispatchActuatorCommand(q,r,{u,p,id,command,getPool,store,mqtt,authorize,origin='admin_dashboard'}){
   const pool=getPool(),c=await pool.connect();const lock='actuator-command/'+p+'/'+id;let locked=false,scopeLocked=false;
   try{
    locked=(await c.query('SELECT pg_try_advisory_lock(hashtext($1)) AS locked',[lock])).rows[0]?.locked===true;
@@ -309,8 +312,8 @@ export async function dispatchActuatorCommand(q,r,{u,p,id,command,getPool,store,
    if(!nat(seq)||seq>MAX_SEQ)return r.status(409).json({error:'Session sequence exhausted; reconnect controller'});
    // Reserve sequence and persist audit BEFORE publishing. Never reuse it.
    const now=Date.now(),commandId=randomUUID(),expiresAt=Math.floor(now/1000)+25;
-   await c.query(`INSERT INTO equipment_actuator_commands(project,device_id,command_id,session,command_seq,command,actor,issued_at,expires_at)
-    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`,[p,id,commandId,session,seq,command,u.username,new Date(now),new Date(expiresAt*1000)]);
+   await c.query(`INSERT INTO equipment_actuator_commands(project,device_id,command_id,session,command_seq,command,actor,issued_at,expires_at,origin)
+    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,[p,id,commandId,session,seq,command,u.username,new Date(now),new Date(expiresAt*1000),origin]);
    const next=store.context(p,id);
    const dispatch=next?.hiveSession===session&&!movementPermission(command,u,next,permissionOptions())&&
     next.hiveLastCommandSeq<seq?await publish(mqtt,`${p}/${id}/cmd/actuator`,{commandId,session,commandSeq:seq,command,expiresAt}):'not_sent';

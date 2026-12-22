@@ -132,7 +132,7 @@ export function installLikkRoutes(app,{route,getPool,ready,secret,hash,verify,st
   if(!ID.test(id)||!allowed(id)||!(await scopedValves(getPool(),u,id)).length)return r.status(404).json({error:'Valve not found'});
   if(!['status','close'].includes(command))return r.status(403).json({error:'Only status and authorized closing are available in the customer portal'});
   if(command==='close'&&(!closeAllowed(u)||q.body?.confirm!==id))return r.status(403).json({error:'Closing not authorized or specific valve confirmation missing'});
-  return dispatchActuatorCommand(q,r,{u:{username:'likk:'+u.username,role:'admin'},p:P,id,command,getPool,store,mqtt,authorize:async c=>{
+  return dispatchActuatorCommand(q,r,{u:{username:'likk:'+u.username,role:'admin'},p:P,id,command,getPool,store,mqtt,origin:'customer_portal',authorize:async c=>{
    const user=await lookup(c,q);if(!user||!(await scopedValves(c,user,id)).length||!allowed(id))return 'Access revoked';
    if(command==='close'&&!closeAllowed(user))return 'Closing permission revoked';return null;
   }});
