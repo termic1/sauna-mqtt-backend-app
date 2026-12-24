@@ -390,6 +390,38 @@ app.post("/api/device/:deviceId/settings",(req,res) => {
     infraredUI:body.infraredUI===undefined ? (existing.infraredUI===undefined ? true : booleanValue(existing.infraredUI)) : booleanValue(body.infraredUI),
     ledTotal,r1Start,r1End,r2Start,r2End
   };
+  // SAUNA_HEATER_CONFIGURATION_V2_4_14
+  const hasHeaterCount = Object.hasOwn(body, "heaterCount");
+  const hasExpectedHeating = Object.hasOwn(body, "expectedHeatingConfiguration");
+  const matchHeatingFw=String(existing.fw||"").match(/^(\d+)\.(\d+)\.(\d+)(?:$|[-+])/);
+  const [hMajor,hMinor,hPatch]=matchHeatingFw ? matchHeatingFw.slice(1).map(Number) : [0,0,0];
+  const newHeatingFw=hMajor>2 || (hMajor===2 && (hMinor>4 || (hMinor===4 && hPatch>=14)));
+  const supportsHeating=newHeatingFw && [1,2].includes(existing.heaterCount) &&
+    typeof existing.infraredUI==="boolean" && !(existing.infraredUI && existing.heaterCount===2);
+  if (!supportsHeating) {
+    if (hasHeaterCount || hasExpectedHeating || newHeatingFw || existing.heaterCount!==undefined)
+      return res.status(409).json({error:"Controller has no valid dual-heater configuration report. Refresh its status before saving."});
+  } else {
+    if (hasHeaterCount && ![1,2].includes(body.heaterCount))
+      return res.status(400).json({error:"heaterCount must be the integer 1 or 2."});
+    const count=hasHeaterCount ? body.heaterCount : existing.heaterCount;
+    const infra=settingsPayload.infraredUI;
+    if (infra && count===2)
+      return res.status(400).json({error:"Infrared and Heater 2 cannot share the auxiliary relay. Select one heater first."});
+    if (hasExpectedHeating && (body.expectedHeatingConfiguration?.heaterCount!==existing.heaterCount ||
+        body.expectedHeatingConfiguration?.infraredUI!==existing.infraredUI))
+      return res.status(409).json({error:"Heating configuration changed. Reopen Settings."});
+    const changed=existing.heaterCount!==count || existing.infraredUI!==infra;
+    if (changed) {
+      const idle=["on","iron","steam","apump","amanual","heater1On","heater2On"].every(k=>existing[k]===false) &&
+        existing.tm===0 && existing.itm===0;
+      const observed=Date.parse(existing._receivedAt||"");
+      if (!idle || (Number.isFinite(observed) && Date.now()-observed>30000))
+        return res.status(409).json({error:"Stop all therapy and wait for a current idle status before changing heating configuration."});
+    }
+    // Old clients leave the heater count unchanged; never silently reassign Heater 2.
+    if (hasHeaterCount) settingsPayload.heaterCount=count;
+  }
   if (modern) {
     const name1=Number(body.name1 ?? existing.name1 ?? 1);
     const name2=Number(body.name2 ?? existing.name2 ?? 2);
